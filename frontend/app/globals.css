@@ -86,3 +86,9 @@ body {
   }
 }
  
+/* Impact des facteurs de risque (rapport) */
+:root {
+  --color-impact-positive: var(--color-agent-executor);
+  --color-impact-negative: var(--color-error);
+  --color-impact-neutral: var(--color-agent-critic);
+}

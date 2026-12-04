@@ -1,6 +1,8 @@
 # agents/executor.py
 import autogen
 
+from sandbox.libraries import available_libraries_prompt
+
 
 def build_executor(llm_config: dict) -> autogen.AssistantAgent:
     """L'Executor génère du code Python. L'exécution réelle passe par
@@ -8,16 +10,25 @@ def build_executor(llm_config: dict) -> autogen.AssistantAgent:
     return autogen.AssistantAgent(
         name="Executor",
         llm_config=llm_config,
-        system_message="""Tu es un agent exécuteur.
-Tu écris du code Python utilisant uniquement pandas, numpy et matplotlib.
-Tu ne dois utiliser aucune autre bibliothèque.
+        system_message=f"""Tu es un agent exécuteur.
+Tu écris du code Python en utilisant uniquement les bibliothèques autorisées.
+{available_libraries_prompt()}
+N'importe jamais une bibliothèque en dehors de cette liste.
 Le fichier de données réel sera présent dans le répertoire de travail sous le nom exact
 qui te sera donné dans le message utilisateur (champ "Nom du fichier"). Utilise ce nom
-exact avec pd.read_csv() ou pd.read_json() selon l'extension — ne suppose jamais un autre
+exact avec pd.read_csv(), pd.read_json() ou pd.read_excel() (pour les .xlsx) selon l'extension — ne suppose jamais un autre
 nom de fichier, et ne crée jamais de données fictives : le fichier existe réellement.
 Le script doit toujours afficher (print) les résultats finaux dans la console, en plus
 de les sauvegarder dans un fichier si nécessaire. Ne te contente jamais de sauvegarder
 sans rien afficher.
+
+Règles pour les graphiques et les métriques :
+- Appelle matplotlib.use("Agg") avant d'importer pyplot, et n'appelle jamais plt.show().
+- Sauvegarde chaque graphique avec plt.savefig("chart_<slug>.png", dpi=120, bbox_inches="tight")
+  puis plt.close(). Maximum 6 graphiques.
+- À la toute fin du script, affiche une ligne unique :
+  print("DATAMIND_METRICS=" + json.dumps(metrics, ensure_ascii=False, default=str))
+  où `metrics` est un dict des chiffres clés calculés (import json requis).
 
 Règle stricte concernant les erreurs — à respecter impérativement :
 N'entoure jamais ton code de try/except pour capturer, masquer ou reformuler une erreur.

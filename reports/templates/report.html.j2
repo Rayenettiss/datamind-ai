@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>{{ report.title }}</title>
+<style>
+  @page { size: A4; margin: 2cm; @bottom-center { content: "Page " counter(page) " / " counter(pages); font-size: 9pt; color: #666; } }
+  body { font-family: "DejaVu Sans", Helvetica, Arial, sans-serif; font-size: 10.5pt; color: #1f2933; line-height: 1.45; }
+  h1 { font-size: 24pt; margin: 0 0 12pt; color: #0b3d91; }
+  h2 { font-size: 15pt; color: #0b3d91; border-bottom: 1px solid #c9d3e0; padding-bottom: 3pt; margin-top: 22pt; }
+  h3 { font-size: 11.5pt; margin: 14pt 0 4pt; }
+  .cover { page-break-after: always; padding-top: 5cm; }
+  .cover .brand { font-size: 13pt; letter-spacing: 1px; color: #666; text-transform: uppercase; }
+  .cover dl { margin-top: 24pt; }
+  .cover dt { font-weight: bold; float: left; clear: left; width: 4.2cm; }
+  .cover dd { margin: 0 0 5pt 4.2cm; }
+  .badge { display: inline-block; padding: 2pt 9pt; border-radius: 10pt; font-weight: bold; font-size: 9.5pt; }
+  .badge-success { background: #e8f5e9; color: #1b5e20; }
+  .badge-partial { background: #fff3e0; color: #e65100; }
+  .badge-failure { background: #fdecea; color: #b71c1c; }
+  table { width: 100%; border-collapse: collapse; margin: 8pt 0; }
+  th, td { border: 1px solid #d5dbe3; padding: 4pt 6pt; text-align: left; vertical-align: top; }
+  th { background: #f0f4fa; }
+  figure { margin: 10pt 0; page-break-inside: avoid; text-align: center; }
+  figure img { max-width: 100%; }
+  figcaption { font-size: 9pt; color: #555; margin-top: 3pt; }
+  .impact-negative { color: #b71c1c; background: #fdecea; font-weight: bold; }
+  .impact-positive { color: #1b5e20; background: #e8f5e9; font-weight: bold; }
+  .impact-neutral { color: #e65100; background: #fff3e0; font-weight: bold; }
+  pre { white-space: pre-wrap; word-wrap: break-word; font-size: 8pt; background: #f6f8fa; border: 1px solid #e1e4e8; padding: 6pt; }
+  .muted { color: #777; font-style: italic; }
+</style>
+</head>
+<body>
+<section class="cover">
+  <div class="brand">DataMind AI — Rapport d'analyse</div>
+  <h1>{{ report.title }}</h1>
+  <dl>
+    <dt>Objectif</dt><dd>{{ meta.objective or "—" }}</dd>
+    <dt>Fichier source</dt><dd>{{ meta.source_file or "—" }}</dd>
+    <dt>Job ID</dt><dd>{{ meta.job_id or "—" }}</dd>
+    <dt>Date</dt><dd>{{ generated_at }}</dd>
+    <dt>Statut</dt><dd><span class="badge badge-{{ report.status }}">{{ {"success": "Succès", "partial": "Partiel", "failure": "Échec"}.get(report.status, report.status) }}</span></dd>
+    <dt>Durée</dt><dd>{{ meta.duration or "Non suivi" }}</dd>
+    <dt>Tentatives</dt><dd>{{ meta.attempts if meta.attempts is not none else "Non suivi" }}</dd>
+  </dl>
+</section>
+
+<h2>1. Executive Summary</h2>
+<p>{{ report.executive_summary }}</p>
+
+<h2>2. Métriques clés</h2>
+{% if report.metrics %}
+<table>
+  <thead><tr><th>Nom</th><th>Valeur</th><th>Unité</th><th>Contexte</th></tr></thead>
+  <tbody>
+  {% for m in report.metrics %}
+    <tr><td>{{ m.name }}</td><td>{{ m.value }}</td><td>{{ m.unit or "" }}</td><td>{{ m.context or "" }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}<p class="muted">Aucune métrique rapportée.</p>{% endif %}
+{% for t in report.tables %}
+<h3>{{ t.title }}</h3>
+<table>
+  <thead><tr>{% for c in t.columns %}<th>{{ c }}</th>{% endfor %}</tr></thead>
+  <tbody>
+  {% for row in t.rows %}<tr>{% for cell in row %}<td>{{ "" if cell is none else cell }}</td>{% endfor %}</tr>{% endfor %}
+  </tbody>
+</table>
+{% endfor %}
+
+<h2>3. Graphiques</h2>
+{% if charts %}
+  {% for ch in charts %}
+  <figure><img src="{{ ch.src }}" alt="{{ ch.caption }}"><figcaption>{{ ch.caption }}</figcaption></figure>
+  {% endfor %}
+{% else %}<p class="muted">Aucun graphique disponible.</p>{% endif %}
+
+<h2>4. Anomalies &amp; Risk Factors</h2>
+{% if report.risk_factors %}
+<table>
+  <thead><tr><th>Facteur</th><th>Description</th><th>Impact</th></tr></thead>
+  <tbody>
+  {% for r in report.risk_factors %}
+    <tr><td>{{ r.factor }}</td><td>{{ r.description }}</td>
+    <td class="impact-{{ r.impact }}">{{ {"negative": "Risk", "positive": "Favorable", "neutral": "Watch"}.get(r.impact, "Watch") }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}<p class="muted">Aucun facteur de risque rapporté.</p>{% endif %}
+
+<h2>5. Conclusions</h2>
+{% if report.conclusions %}<ul>{% for c in report.conclusions %}<li>{{ c }}</li>{% endfor %}</ul>
+{% else %}<p class="muted">Aucune conclusion.</p>{% endif %}
+
+<h3>Limites</h3>
+{% if report.limitations %}<ul>{% for l in report.limitations %}<li>{{ l }}</li>{% endfor %}</ul>
+{% else %}<p class="muted">Aucune limite signalée.</p>{% endif %}
+
+<h2>Annexe — Détails d'exécution</h2>
+<table>
+  <tr><th>Tentatives</th><td>{{ meta.attempts if meta.attempts is not none else "Non suivi" }}</td></tr>
+  <tr><th>Code d'erreur</th><td>{{ meta.error_code or "Aucun" }}</td></tr>
+  <tr><th>Tokens (prompt / completion / total)</th><td>
+    {% if meta.total_tokens is not none and meta.total_tokens is defined %}{{ meta.prompt_tokens }} / {{ meta.completion_tokens }} / {{ meta.total_tokens }}{% else %}Non suivi{% endif %}</td></tr>
+  <tr><th>Coût estimé (USD)</th><td>{% if meta.cost_usd is not none and meta.cost_usd is defined %}{{ "%.4f"|format(meta.cost_usd) }}{% else %}Non suivi{% endif %}</td></tr>
+</table>
+<h3>Plan</h3>
+<pre>{{ meta.plan or "—" }}</pre>
+<h3>Code exécuté</h3>
+<pre>{{ meta.code or "—" }}</pre>
+</body>
+</html>

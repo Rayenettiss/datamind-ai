@@ -1,5 +1,7 @@
 // components/StatusBadge.tsx
-export type JobStatus = "PENDING" | "RUNNING" | "DONE" | "FAILED";
+import type { JobStatus } from "@/lib/types";
+
+export type { JobStatus };
 
 const STATUS_CONFIG: Record<JobStatus, { label: string; color: string; pulse?: boolean }> = {
   PENDING: { label: "PENDING", color: "var(--color-tertiary)" },
