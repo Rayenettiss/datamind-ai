@@ -1,18 +1,35 @@
 # events.py
 import json
+import logging
+import os
+import time
+
 import redis
 
-redis_client = redis.Redis(host="localhost", port=6379, db=0)
+logger = logging.getLogger(__name__)
+
+HISTORY_TTL_SECONDS = 3600
+
+redis_client = redis.Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"))
 
 
-def publish_event(job_id: str, event: dict) -> None:
+def publish_event(job_id: str, event: dict) -> int:
     """Publie un événement en direct ET l'ajoute à l'historique persistant du job,
-    pour qu'un rechargement de page en cours de route puisse retrouver ce qui
-    s'est déjà passé avant de s'abonner aux événements à venir."""
+    avec un numéro de séquence (seq) et un horodatage (ts). Retourne seq, ou -1
+    en cas d'erreur (la publication ne doit jamais casser le pipeline)."""
     channel = f"job:{job_id}"
     history_key = f"job-history:{job_id}"
-
-    payload = json.dumps(event)
-    redis_client.publish(channel, payload)
-    redis_client.rpush(history_key, payload)
-    redis_client.expire(history_key, 3600)  # nettoyage auto après 1h
+    seq_key = f"job-seq:{job_id}"
+    try:
+        seq = int(redis_client.incr(seq_key))
+        payload = json.dumps({**event, "seq": seq, "ts": time.time()}, default=str)
+        pipe = redis_client.pipeline(transaction=True)
+        pipe.rpush(history_key, payload)
+        pipe.expire(history_key, HISTORY_TTL_SECONDS)
+        pipe.expire(seq_key, HISTORY_TTL_SECONDS)
+        pipe.publish(channel, payload)
+        pipe.execute()
+        return seq
+    except Exception as e:
+        logger.warning("publish_event a échoué pour %s : %s", job_id, e)
+        return -1

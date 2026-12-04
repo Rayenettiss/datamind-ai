@@ -5,9 +5,11 @@ import {useDropzone, type FileRejection} from 'react-dropzone';
 import {useRouter} from 'next/navigation';
 import {UploadCloud, FileText, X, Loader2, AlertCircle} from 'lucide-react';
 import { startAnalysis } from '@/lib/api';
+import { useToast } from '@/components/Toast';
 
 export default function NewAnalysisPage() {
   const router = useRouter();
+  const toast = useToast();
   const [file, setFile] = useState<File | null>(null);
   const [objective, setObjective] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -25,19 +27,20 @@ export default function NewAnalysisPage() {
       if (code === "file-too-large") {
         setError("File is too large. Maximum size is 50MB.");
       } else if (code === "file-invalid-type") {
-        setError("Invalid file type. Please upload a PDF or DOCX file.");
+        setError("Please upload a CSV, JSON or XLSX file.");
       } else {
         setError("File upload error. Please try again.");
       }
-  }
-  setError(null);
-  setFile(acceptedFiles[0]);
+      return;
+    }
+    setError(null);
+    setFile(acceptedFiles[0] ?? null);
   }, []);
 
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
     accept: {
-      "text/xlsx": [".xlsx"],
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"],
       "application/json": [".json"],
       "text/csv": [".csv"],
       "application/vnd.ms-excel": [".csv"],
@@ -55,6 +58,7 @@ export default function NewAnalysisPage() {
 
     try{
       const {job_id} = await startAnalysis(objective, file);
+      toast.info("Analysis started");
       router.push(`/run/${job_id}`);
     } catch (err) {
       setError(
@@ -100,7 +104,7 @@ export default function NewAnalysisPage() {
                 Drag a file here, or click to browse
               </p>
               <p className="text-body-sm text-[var(--color-on-surface-variant)]">
-                CSV or JSON, up to 50MB
+                CSV, JSON or XLSX, up to 50MB
               </p>
             </div>
           ) : (

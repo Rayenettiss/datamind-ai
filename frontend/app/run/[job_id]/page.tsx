@@ -1,8 +1,9 @@
 // app/run/[job_id]/page.tsx
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { useParams } from "next/navigation";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import Link from "next/link";
+import { useParams, useRouter } from "next/navigation";
 import {
   Check,
   Loader2,
@@ -15,39 +16,33 @@ import {
   ListChecks,
   ScrollText,
   Brain,
+  Info,
 } from "lucide-react";
-import { API_BASE_URL } from "@/lib/api";
-import StatusBadge, { type JobStatus } from "@/components/StatusBadge";
+import { getResult } from "@/lib/api";
+import StatusBadge from "@/components/StatusBadge";
+import { useToast } from "@/components/Toast";
+import { useJobStream } from "@/lib/useJobStream";
+import {
+  applyEvent,
+  initialJobState,
+  stateFromResult,
+  type AgentActivity,
+  type JobState,
+} from "@/lib/jobReducer";
+import type { AgentKey, JobStatus, StreamEvent } from "@/lib/types";
 
-type JobStatus = "PENDING" | "RUNNING" | "DONE" | "FAILED";
-type AgentKey = "PLANNER" | "EXECUTOR" | "CRITIC" | "REPORTER";
-type AgentState = "idle" | "running" | "done" | "skipped";
-interface SandboxResult {
-  stdout: string;
-  stderr: string;
-  returncode: number;
-}
+type JobAction =
+  | { type: "event"; evt: StreamEvent }
+  | { type: "hydrate"; state: JobState };
 
-interface PipelineResult {
-  plan: string;
-  code: string;
-  sandbox_result: SandboxResult;
-  attempts: number;
-  summary: string;
-}
-
-interface JobResponse {
-  job_id: string;
-  status: JobStatus;
-  result: PipelineResult | null;
-  error: string | null;
-}
-
-interface AgentActivity {
-  state: AgentState;
-  content?: string;
-  attempts?: number;
-  receivedAt?: number; // timestamp du navigateur au moment de la réception de l'événement
+function jobReducer(state: JobState, action: JobAction): JobState {
+  if (action.type === "hydrate") {
+    // ne jamais écraser un état plus avancé reçu par le flux
+    if (state.finished && !action.state.finished) return state;
+    if (!action.state.finished && state.lastSeq >= 0) return state;
+    return { ...action.state, lastSeq: Math.max(state.lastSeq, action.state.lastSeq) };
+  }
+  return applyEvent(state, action.evt);
 }
 
 const STEPS = ["PLANNING", "EXECUTING", "CRITIQUING", "REPORTING"] as const;
@@ -332,7 +327,7 @@ function DetailPanel({
           </div>
         ) : activity.state === "skipped" ? (
           <p className="text-body-sm text-[var(--color-on-surface-variant)]">
-            The Critic wasn't invoked — the Executor's script succeeded on the first attempt,
+            The Critic wasn&apos;t invoked — the Executor&apos;s script succeeded on the first attempt,
             so there was nothing to review.
           </p>
         ) : selected === "EXECUTOR" ? (
@@ -349,156 +344,74 @@ function DetailPanel({
   );
 }
 
-const initialAgents: Record<AgentKey, AgentActivity> = {
-  PLANNER: { state: "idle" },
-  EXECUTOR: { state: "idle" },
-  CRITIC: { state: "idle" },
-  REPORTER: { state: "idle" },
-};
-
 export default function RunPage() {
   const params = useParams<{ job_id: string }>();
   const jobId = params.job_id;
+  const router = useRouter();
+  const toast = useToast();
 
-  const [status, setStatus] = useState<JobStatus>("PENDING");
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [wsError, setWsError] = useState<string | null>(null);
-  const [agents, setAgents] = useState<Record<AgentKey, AgentActivity>>(initialAgents);
+  const [job, dispatch] = useReducer(jobReducer, initialJobState);
+  const [hydrated, setHydrated] = useState(false);
   const [selectedAgent, setSelectedAgent] = useState<AgentKey | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
-  const startRef = useRef<number>(Date.now());
-  const wsRef = useRef<WebSocket | null>(null);
+  const startRef = useRef<number>(0);
+  const notifiedRef = useRef(false);
 
-  // 1. Vérification initiale : le job est peut-être déjà terminé (page rechargée après coup)
- useEffect(() => {
-  if (!jobId) return;
+  const { status, agents } = job;
 
-  async function checkExisting() {
-    try {
-      const res = await fetch(`${API_BASE_URL}/result/${jobId}`);
-      if (!res.ok) return;
-      const data: JobResponse = await res.json();
-      setStatus(data.status);
-
-      if (data.status === "DONE" && data.result) {
-        const now = Date.now();
-        setAgents({
-          PLANNER: { state: "done", content: data.result.plan, receivedAt: now },
-          EXECUTOR: {
-            state: "done",
-            content: data.result.code,
-            attempts: data.result.attempts,
-            receivedAt: now,
-          },
-          CRITIC:
-            data.result.attempts > 0
-              ? {
-                  state: "done",
-                  content: `Reviewed ${data.result.attempts} failed attempt(s).`,
-                  receivedAt: now,
-                }
-              : { state: "skipped", receivedAt: now },
-          REPORTER: { state: "done", content: data.result.summary, receivedAt: now },
-        });
-        setSelectedAgent("PLANNER");
-        return;
-      }
-
-      if (data.status === "FAILED") {
-        setErrorMsg(data.error);
-        return;
-      }
-
-      // Job encore en cours : on rejoue l'historique des événements déjà survenus
-      const histRes = await fetch(`${API_BASE_URL}/events/${jobId}`);
-      if (!histRes.ok) return;
-      const { events } = await histRes.json();
-
-      const replayed: Record<AgentKey, AgentActivity> = { ...initialAgents };
-      const now = Date.now();
-      for (const evt of events) {
-        if (evt.agent) {
-          replayed[evt.agent as AgentKey] =
-            evt.status === "running"
-              ? { state: "running", receivedAt: now }
-              : { state: "done", content: evt.content, attempts: evt.attempts, receivedAt: now };
-        }
-      }
-      setAgents(replayed);
-      const firstDone = (Object.keys(replayed) as AgentKey[]).find(
-        (a) => replayed[a].state !== "idle"
-      );
-      if (firstDone) setSelectedAgent(firstDone);
-    } catch {
-      // silencieux — le WebSocket prendra le relais
-    }
-  }
-
-  checkExisting();
-}, [jobId]);
-
-  // 2. Connexion WebSocket pour les mises à jour en direct
+  // 1. État initial : le job est peut-être déjà terminé (page rechargée)
   useEffect(() => {
-  if (!jobId) return;
+    if (!jobId) return;
+    let cancelled = false;
+    getResult(jobId)
+      .then((data) => {
+        if (cancelled) return;
+        dispatch({ type: "hydrate", state: stateFromResult(data.status, data.result, data.error) });
+        if (data.status === "DONE" || data.status === "FAILED") notifiedRef.current = true;
+      })
+      .catch(() => {
+        // silencieux — le flux temps réel prendra le relais
+      })
+      .finally(() => {
+        if (!cancelled) setHydrated(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [jobId]);
 
-  const wsUrl = API_BASE_URL.replace(/^http/, "ws");
-  const ws = new WebSocket(`${wsUrl}/stream/${jobId}`);
-  wsRef.current = ws;
+  const onEvent = useCallback((evt: StreamEvent) => dispatch({ type: "event", evt }), []);
 
-  ws.onopen = () => setWsError(null);
+  // 2. Flux temps réel avec reconnexion ; coupé une fois le job terminé
+  const { connection, retryIn, retryNow } = useJobStream(jobId, {
+    enabled: hydrated && !job.finished,
+    onEvent,
+  });
 
-  ws.onmessage = (event) => {
-    const data = JSON.parse(event.data);
+  // Sélection par défaut : premier agent actif (dérivée, sans effet)
+  const effectiveSelected =
+    selectedAgent ?? (Object.keys(agents) as AgentKey[]).find((a) => agents[a].state !== "idle") ?? null;
 
-    if (data.event === "PIPELINE_DONE") {
-      setStatus("DONE");
-      return;
+  // Notification de fin + redirection vers le rapport
+  useEffect(() => {
+    if (!job.finished || notifiedRef.current) return;
+    notifiedRef.current = true;
+    if (status === "DONE") {
+      toast.success("Analysis complete");
+      const t = setTimeout(() => router.push(`/history/${jobId}`), 1500);
+      return () => clearTimeout(t);
     }
-
-    if (data.agent) {
-    const agent: AgentKey = data.agent;
-    setStatus("RUNNING");
-    setAgents((prev) => ({
-      ...prev,
-      [agent]:
-        data.status === "running"
-          ? { state: "running", receivedAt: Date.now() }
-          : data.status === "skipped"
-            ? { state: "skipped", receivedAt: Date.now() }
-            : data.status === "warning"
-              ? prev[agent] // on ignore visuellement, le warning est déjà loggé côté backend
-              : {
-                  state: "done",
-                  content: data.content,
-                  attempts: data.attempts,
-                  receivedAt: Date.now(),
-                },
-    }));
-    setSelectedAgent((prev) => prev ?? agent);
-  }
-  };
-
-  ws.onerror = () => {
-    // Ignore les erreurs qui surviennent avant que la connexion soit établie
-    // (comportement normal du Strict Mode de React en développement)
-    if (ws.readyState === WebSocket.OPEN) {
-      setWsError("Live connection lost — showing the last known state.");
-    }
-  };
-
-  return () => {
-    if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-      ws.close();
-    }
-  };
-}, [jobId]);
+    toast.error(job.error ? `Analysis failed: ${job.error}` : "Analysis failed");
+  }, [job.finished, job.error, status, jobId, router, toast]);
 
   useEffect(() => {
+    startRef.current = Date.now();
+    if (job.finished) return;
     const tick = setInterval(() => {
       setElapsedSec(Math.floor((Date.now() - startRef.current) / 1000));
     }, 1000);
     return () => clearInterval(tick);
-  }, []);
+  }, [job.finished]);
 
   return (
     <div className="flex flex-col gap-6">
@@ -506,18 +419,38 @@ export default function RunPage() {
         <div className="flex items-center gap-3">
           <h1 className="text-headline-md text-[var(--color-on-surface)]">
             Run:{" "}
-            <span className="text-code-md text-[var(--color-on-surface-variant)]">
-              {jobId}
-            </span>
+            <span className="text-code-md text-[var(--color-on-surface-variant)]">{jobId}</span>
           </h1>
           <StatusBadge status={status} />
         </div>
       </div>
 
-      {wsError && (
+      {!job.finished && (connection === "reconnecting" || connection === "failed") && (
         <div className="flex items-center gap-2 rounded border border-[var(--color-error-container)] bg-[var(--color-error-soft)] px-3 py-2">
           <XCircle size={16} className="shrink-0 text-[var(--color-error)]" />
-          <p className="text-body-sm text-[var(--color-error)]">{wsError}</p>
+          <p className="text-body-sm flex-1 text-[var(--color-error)]">
+            {connection === "reconnecting"
+              ? `Reconnecting in ${retryIn ?? 0}s…`
+              : "Live connection lost — showing last known state."}
+          </p>
+          <button
+            type="button"
+            onClick={retryNow}
+            className="text-body-sm rounded border border-[var(--color-error-container)] px-3 py-1 text-[var(--color-error)] hover:opacity-80"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      {job.notices.length > 0 && (
+        <div className="flex flex-col gap-1">
+          {job.notices.map((n, i) => (
+            <div key={i} className="flex items-start gap-2">
+              <Info size={14} className="mt-0.5 shrink-0 text-[var(--color-agent-critic)]" />
+              <p className="text-body-sm text-[var(--color-on-surface-variant)]">{n}</p>
+            </div>
+          ))}
         </div>
       )}
 
@@ -528,9 +461,20 @@ export default function RunPage() {
           <XCircle size={18} className="mt-0.5 shrink-0 text-[var(--color-error)]" />
           <div>
             <p className="text-body-md font-semibold text-[var(--color-error)]">The run failed</p>
+            {job.errorCode && (
+              <p className="text-code-md mt-1 text-[var(--color-error)]">{job.errorCode}</p>
+            )}
             <p className="text-body-sm mt-1 text-[var(--color-on-surface-variant)]">
-              {errorMsg ?? "No error details were returned."}
+              {job.error ?? "No error details were returned."}
             </p>
+            {job.reportAvailable && (
+              <Link
+                href={`/history/${jobId}`}
+                className="text-body-sm mt-2 inline-block text-[var(--color-secondary)] hover:underline"
+              >
+                View report
+              </Link>
+            )}
           </div>
         </div>
       )}
@@ -539,10 +483,10 @@ export default function RunPage() {
         <AgentActivityStream
           agents={agents}
           status={status}
-          selected={selectedAgent}
+          selected={effectiveSelected}
           onSelect={setSelectedAgent}
         />
-        <DetailPanel selected={selectedAgent} agents={agents} />
+        <DetailPanel selected={effectiveSelected} agents={agents} />
       </div>
     </div>
   );

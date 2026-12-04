@@ -34,3 +34,18 @@ celery_log.txt
 body*.json
 test_mogrify.py
 test_similarity_query.py
+
+# Stockage local des rapports et artefacts
+storage_data/
+
+# Tests
+.pytest_cache/
+
+# Scripts de vérification locaux
+scripts/*.local.py
+
+# Frontend (variables locales)
+frontend/.env.local
+
+# Journaux
+*.log

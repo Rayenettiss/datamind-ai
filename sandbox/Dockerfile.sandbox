@@ -1,8 +1,12 @@
-# backend/sandbox/Dockerfile.sandbox
-FROM python:3.10-slim
+# sandbox/Dockerfile.sandbox
+# Build : docker build -f sandbox/Dockerfile.sandbox -t datamind-sandbox sandbox
+FROM python:3.11-slim
 
 WORKDIR /workspace
 
-RUN pip install --no-cache-dir pandas numpy matplotlib
+COPY requirements-sandbox.txt /tmp/requirements-sandbox.txt
+RUN pip install --no-cache-dir -r /tmp/requirements-sandbox.txt
+
+ENV MPLBACKEND=Agg
 
 CMD ["python"]

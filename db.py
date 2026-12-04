@@ -17,6 +17,10 @@ DB_CONFIG = {
 
 
 def get_connection():
+    # DATABASE_URL (si défini) prime sur la configuration locale par défaut
+    url = os.getenv("DATABASE_URL")
+    if url:
+        return psycopg2.connect(url, cursor_factory=RealDictCursor)
     return psycopg2.connect(**DB_CONFIG, cursor_factory=RealDictCursor)
 
 
@@ -48,30 +52,61 @@ def init_db() -> None:
                     created_at TIMESTAMP DEFAULT NOW()
                 );
             """)
-            # pgvector — mémoire long terme (plans réussis)
-            cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS plan_embeddings (
-                    id SERIAL PRIMARY KEY,
-                    job_id TEXT REFERENCES runs(job_id),
-                    objective TEXT,
-                    plan_text TEXT,
-                    summary_text TEXT,
-                    embedding VECTOR(1536),
-                    created_at TIMESTAMP DEFAULT NOW()
-                );
-            """)
-            # Pas d'index IVFFlat pour l'instant. Testé en juillet 2026 :
-            # IVFFlat avec lists=100 sur une table de ~6 lignes fait
-            # silencieusement retourner un scan ANN vide (aucune ligne
-            # scannée dans le seul bucket sondé), sans erreur ni warning —
-            # alors qu'un scan séquentiel simple trouve des similarités de
-            # 0.94-0.99. Un scan séquentiel est instantané à ce volume.
-            # À revisiter une fois plan_embeddings dans les centaines/milliers
-            # de lignes : soit IVFFlat avec lists ≈ sqrt(rows), soit HNSW
-            # (vector_cosine_ops), qui n'a pas cette pathologie à faible volume.
-            cur.execute("DROP INDEX IF EXISTS plan_embeddings_cosine_idx;")
+            # Colonnes d'usage (tokens / coût) et code d'erreur — Phase 4
+            for stmt in (
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS prompt_tokens INTEGER;",
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS completion_tokens INTEGER;",
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION;",
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS tokens_source TEXT;",
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS error_code TEXT;",
+                "ALTER TABLE agent_logs ADD COLUMN IF NOT EXISTS prompt_tokens INTEGER;",
+                "ALTER TABLE agent_logs ADD COLUMN IF NOT EXISTS completion_tokens INTEGER;",
+                "ALTER TABLE agent_logs ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION;",
+                "ALTER TABLE agent_logs ADD COLUMN IF NOT EXISTS duration_ms INTEGER;",
+            ):
+                cur.execute(stmt)
+            # Horodatages avec fuseau : les lignes existantes sont interprétées
+            # dans le fuseau de la session (idempotent si déjà TIMESTAMPTZ).
+            for stmt in (
+                "ALTER TABLE runs ALTER COLUMN started_at TYPE TIMESTAMPTZ;",
+                "ALTER TABLE runs ALTER COLUMN ended_at TYPE TIMESTAMPTZ;",
+                "ALTER TABLE agent_logs ALTER COLUMN created_at TYPE TIMESTAMPTZ;",
+            ):
+                cur.execute(stmt)
+            cur.execute("CREATE INDEX IF NOT EXISTS runs_started_at_idx ON runs (started_at DESC);")
+        # On valide d'abord le cœur du schéma : l'absence de pgvector ne doit pas l'annuler.
         conn.commit()
+
+        # pgvector — mémoire long terme (plans réussis), isolée dans sa propre transaction
+        try:
+            with conn.cursor() as cur:
+                cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS plan_embeddings (
+                        id SERIAL PRIMARY KEY,
+                        job_id TEXT REFERENCES runs(job_id),
+                        objective TEXT,
+                        plan_text TEXT,
+                        summary_text TEXT,
+                        embedding VECTOR(1536),
+                        created_at TIMESTAMP DEFAULT NOW()
+                    );
+                """)
+                # Pas d'index IVFFlat pour l'instant. Testé en juillet 2026 :
+                # IVFFlat avec lists=100 sur une table de ~6 lignes fait
+                # silencieusement retourner un scan ANN vide (aucune ligne
+                # scannée dans le seul bucket sondé), sans erreur ni warning —
+                # alors qu'un scan séquentiel simple trouve des similarités de
+                # 0.94-0.99. Un scan séquentiel est instantané à ce volume.
+                # À revisiter une fois plan_embeddings dans les centaines/milliers
+                # de lignes : soit IVFFlat avec lists ≈ sqrt(rows), soit HNSW
+                # (vector_cosine_ops), qui n'a pas cette pathologie à faible volume.
+                cur.execute("DROP INDEX IF EXISTS plan_embeddings_cosine_idx;")
+                cur.execute("ALTER TABLE plan_embeddings ALTER COLUMN created_at TYPE TIMESTAMPTZ;")
+            conn.commit()
+        except psycopg2.Error as e:
+            conn.rollback()
+            print(f"[db] pgvector indisponible, mémoire long terme désactivée : {e}", flush=True)
     finally:
         conn.close()
 
@@ -93,35 +128,157 @@ def create_run(job_id: str, source_file: str, objective: str) -> None:
         conn.close()
 
 
-def finish_run(job_id: str, status: str, final_result: dict | None) -> None:
+def finish_run(job_id: str, status: str, final_result: dict | None, error_code: str | None = None) -> None:
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 UPDATE runs
-                SET status = %s, ended_at = NOW(), final_result = %s
+                SET status = %s, ended_at = NOW(), final_result = %s, error_code = %s
                 WHERE job_id = %s;
                 """,
-                (status, json.dumps(final_result) if final_result else None, job_id),
+                (
+                    status,
+                    json.dumps(final_result, default=str) if final_result else None,
+                    error_code,
+                    job_id,
+                ),
             )
         conn.commit()
     finally:
         conn.close()
 
 
-def log_agent_message(job_id: str, agent_name: str, message_type: str, content: str) -> None:
+def log_agent_message(
+    job_id: str,
+    agent_name: str,
+    message_type: str,
+    content: str,
+    tokens_used: int | None = None,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+    cost_usd: float | None = None,
+    duration_ms: int | None = None,
+) -> None:
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO agent_logs (job_id, agent_name, message_type, content)
-                VALUES (%s, %s, %s, %s);
+                INSERT INTO agent_logs
+                    (job_id, agent_name, message_type, content, tokens_used,
+                     prompt_tokens, completion_tokens, cost_usd, duration_ms)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s);
                 """,
-                (job_id, agent_name, message_type, content),
+                (job_id, agent_name, message_type, content, tokens_used,
+                 prompt_tokens, completion_tokens, cost_usd, duration_ms),
             )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def update_run_usage(
+    job_id: str,
+    total_tokens: int | None,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+    cost_usd: float | None,
+    tokens_source: str | None,
+) -> None:
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE runs
+                SET total_tokens = %s, prompt_tokens = %s, completion_tokens = %s,
+                    cost_usd = %s, tokens_source = %s
+                WHERE job_id = %s;
+                """,
+                (total_tokens, prompt_tokens, completion_tokens, cost_usd, tokens_source, job_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_run(job_id: str) -> dict | None:
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM runs WHERE job_id = %s;", (job_id,))
+            row = cur.fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def list_runs(limit: int = 20, offset: int = 0, status: str | None = None) -> tuple[list[dict], int]:
+    """Liste paginée des runs (sans final_result), du plus récent au plus ancien."""
+    where = "WHERE status = %s" if status else ""
+    params: list = [status] if status else []
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT COUNT(*) AS n FROM runs {where};", params)
+            total = cur.fetchone()["n"]
+            cur.execute(
+                f"""
+                SELECT job_id, source_file, objective, status, started_at, ended_at,
+                       EXTRACT(EPOCH FROM (ended_at - started_at))::float AS duration_seconds,
+                       total_tokens, cost_usd, error_code,
+                       (final_result->>'report_pdf') IS NOT NULL AS has_report
+                FROM runs {where}
+                ORDER BY started_at DESC
+                LIMIT %s OFFSET %s;
+                """,
+                params + [limit, offset],
+            )
+            rows = [dict(r) for r in cur.fetchall()]
+        return rows, total
+    finally:
+        conn.close()
+
+
+def get_stats() -> dict:
+    """Statistiques agrégées en une seule requête. Moyennes sur les runs terminés."""
+    conn = get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_runs,
+                    COUNT(*) FILTER (WHERE status = 'DONE') AS done_runs,
+                    COUNT(*) FILTER (WHERE status = 'FAILED') AS failed_runs,
+                    COUNT(*) FILTER (WHERE status = 'RUNNING') AS running_runs,
+                    AVG(EXTRACT(EPOCH FROM (ended_at - started_at)))
+                        FILTER (WHERE status IN ('DONE', 'FAILED') AND ended_at IS NOT NULL) AS avg_duration_seconds,
+                    AVG(cost_usd) FILTER (WHERE status IN ('DONE', 'FAILED') AND cost_usd IS NOT NULL) AS avg_cost_usd,
+                    AVG(total_tokens) FILTER (WHERE status IN ('DONE', 'FAILED') AND total_tokens IS NOT NULL) AS avg_total_tokens,
+                    COUNT(*) FILTER (WHERE status IN ('DONE', 'FAILED') AND cost_usd IS NOT NULL) AS cost_tracked_runs
+                FROM runs;
+                """
+            )
+            r = cur.fetchone()
+        finished = (r["done_runs"] or 0) + (r["failed_runs"] or 0)
+
+        def _f(v):
+            return float(v) if v is not None else None
+
+        return {
+            "total_runs": int(r["total_runs"]),
+            "done_runs": int(r["done_runs"]),
+            "failed_runs": int(r["failed_runs"]),
+            "running_runs": int(r["running_runs"]),
+            "success_rate": (r["done_runs"] / finished) if finished else None,
+            "avg_duration_seconds": _f(r["avg_duration_seconds"]),
+            "avg_cost_usd": _f(r["avg_cost_usd"]),
+            "avg_total_tokens": _f(r["avg_total_tokens"]),
+            "cost_tracked_runs": int(r["cost_tracked_runs"]),
+        }
     finally:
         conn.close()
 
